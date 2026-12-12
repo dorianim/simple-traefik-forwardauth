@@ -65,6 +65,10 @@ The following headers are provided to be forwarded to the protected application:
 - `x-forwarded-groups`: `groups`-claim, groups are seperated by pipes (`|`)
 - `x-forwarded-roles`: `roles`-claim, roles are seperated by pipes (`|`)
 
+## Token renewal
+
+When the access token expires, the provider must return a fresh, signed ID token with `preferred_username` for the same user. The session takes its name, email, groups and roles from that token. Omitted claims clear the corresponding forwarded headers. If the ID token is missing or fails validation, the user must sign in again.
+
 ## Note
 
 I don't have a lot of spare time to maintain this project, so I'm really trying to keep this as simple as possible. 

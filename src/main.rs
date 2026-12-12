@@ -53,6 +53,18 @@ struct AdditionalUserClaims {
 }
 impl AdditionalClaims for AdditionalUserClaims {}
 
+type OidcTokenResponse = StandardTokenResponse<
+    IdTokenFields<
+        AdditionalUserClaims,
+        EmptyExtraTokenFields,
+        CoreGenderClaim,
+        CoreJweContentEncryptionAlgorithm,
+        CoreJwsSigningAlgorithm,
+        CoreJsonWebKeyType,
+    >,
+    CoreTokenType,
+>;
+
 type ClientWithAdditionalClaims = Client<
     AdditionalUserClaims,
     CoreAuthDisplay,
@@ -64,17 +76,7 @@ type ClientWithAdditionalClaims = Client<
     CoreJsonWebKey,
     CoreAuthPrompt,
     StandardErrorResponse<CoreErrorResponseType>,
-    StandardTokenResponse<
-        IdTokenFields<
-            AdditionalUserClaims,
-            EmptyExtraTokenFields,
-            CoreGenderClaim,
-            CoreJweContentEncryptionAlgorithm,
-            CoreJwsSigningAlgorithm,
-            CoreJsonWebKeyType,
-        >,
-        CoreTokenType,
-    >,
+    OidcTokenResponse,
     CoreTokenType,
     CoreTokenIntrospectionResponse,
     CoreRevocableToken,
@@ -144,6 +146,8 @@ async fn main() {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct User {
+    // Older cookies lack this binding and require a new login at expiry.
+    identity: Option<Box<SessionIdentity>>,
     username: String,
     name: Option<String>,
     email: Option<String>,
@@ -151,6 +155,13 @@ struct User {
     roles: Option<Vec<String>>,
     oidc_token_expires_after: u64,
     oidc_refresh_token: Option<RefreshToken>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SessionIdentity {
+    issuer: IssuerUrl,
+    subject: openidconnect::SubjectIdentifier,
+    nonce: Nonce,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -298,57 +309,12 @@ async fn oauth(
         .await
         .expect("Error getting token response");
 
-    // Extract the ID token claims after verifying its authenticity and nonce.
-    let id_token = token_response.id_token().expect("ID token error");
-
-    let claims = id_token
-        .claims(&oidc_client.id_token_verifier(), &oidc_state.nonce)
-        .expect("Error getting claims");
-
-    // Verify the access token hash to ensure that the access token hasn't been substituted for
-    // another user's.
-    if let Some(expected_access_token_hash) = claims.access_token_hash() {
-        let actual_access_token_hash = AccessTokenHash::from_token(
-            token_response.access_token(),
-            &id_token
-                .signing_alg()
-                .expect("signing alg missing in id token"),
-        )
-        .expect("Error calculating access token hash");
-        if actual_access_token_hash != *expected_access_token_hash {
-            panic!("Invalid access token");
-        }
-    }
-
-    let oidc_token_expires_after = SystemTime::now()
-        .checked_add(
-            token_response
-                .expires_in()
-                .unwrap_or(Duration::new(60 * 30, 0)),
-        )
-        .expect("Error calculating time of token expiry")
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .expect("Error calculating time of token expiry")
-        .as_secs();
-
-    let additional_claims = claims.additional_claims();
-    println!("Additional claims: {:#?}", additional_claims);
-
-    let logged_in_user = User {
-        username: claims
-            .preferred_username()
-            .expect("Error: The preferred_username claim is missing from the token")
-            .to_string(),
-        name: claims
-            .name()
-            .map(|n| n.get(None).map(|n| n.as_str().to_string()))
-            .flatten(),
-        email: claims.email().map(|e| e.to_string()),
-        groups: additional_claims.groups.clone(),
-        roles: additional_claims.roles.clone(),
-        oidc_token_expires_after,
-        oidc_refresh_token: token_response.refresh_token().map(|t| t.to_owned()),
-    };
+    let logged_in_user = user_from_token(
+        &oidc_client,
+        &token_response,
+        TokenGrant::Login(&oidc_state.nonce),
+    )
+    .ok_or(StatusCode::UNAUTHORIZED)?;
 
     println!("User {} logged in successfully!", logged_in_user.username);
 
@@ -508,38 +474,98 @@ async fn handle_unauthorized_request<B>(
 }
 
 async fn handle_expired_token(state: &AppState, logged_in_user: User) -> Option<User> {
-    if logged_in_user.oidc_refresh_token.is_none() {
-        return None;
-    }
-
-    let token_response = state
+    let identity = logged_in_user.identity?;
+    let refresh_token = logged_in_user.oidc_refresh_token?;
+    let response = state
         .oidc_client
-        .exchange_refresh_token(&logged_in_user.oidc_refresh_token.unwrap())
+        .exchange_refresh_token(&refresh_token)
         .request_async(async_http_client)
-        .await;
+        .await
+        .ok()?;
 
-    if let Err(e) = token_response {
-        println!("Error exchanging refresh token: {e}");
-        return None;
+    user_from_token(
+        &state.oidc_client,
+        &response,
+        TokenGrant::Refresh(&identity, refresh_token),
+    )
+}
+
+enum TokenGrant<'a> {
+    Login(&'a Nonce),
+    Refresh(&'a SessionIdentity, RefreshToken),
+}
+
+fn user_from_token(
+    client: &ClientWithAdditionalClaims,
+    token_response: &OidcTokenResponse,
+    grant: TokenGrant<'_>,
+) -> Option<User> {
+    let id_token = token_response.id_token()?;
+    let verifier = client.id_token_verifier();
+    let (claims, nonce, previous_refresh_token) = match grant {
+        TokenGrant::Login(nonce) => (id_token.claims(&verifier, nonce).ok()?, nonce.clone(), None),
+        TokenGrant::Refresh(identity, refresh_token) => {
+            // A refreshed ID token may omit the original nonce.
+            let verify_nonce = |nonce: Option<&Nonce>| match nonce {
+                Some(nonce) if nonce != &identity.nonce => Err("nonce mismatch".to_owned()),
+                _ => Ok(()),
+            };
+            let claims = id_token.claims(&verifier, verify_nonce).ok()?;
+            if claims.subject() != &identity.subject || claims.issuer() != &identity.issuer {
+                return None;
+            }
+            (claims, identity.nonce.clone(), Some(refresh_token))
+        }
+    };
+    if let Some(party) = claims.authorized_party() {
+        if !claims
+            .audiences()
+            .iter()
+            .any(|aud| aud.as_str() == party.as_str())
+        {
+            return None;
+        }
     }
-
-    let token_response = token_response.unwrap();
+    if let Some(expected) = claims.access_token_hash() {
+        let actual = AccessTokenHash::from_token(
+            token_response.access_token(),
+            &id_token.signing_alg().ok()?,
+        )
+        .ok()?;
+        if actual != *expected {
+            return None;
+        }
+    }
 
     let oidc_token_expires_after = SystemTime::now()
         .checked_add(
             token_response
                 .expires_in()
                 .unwrap_or(Duration::new(60 * 30, 0)),
-        )
-        .expect("Error calculating time of token expiry")
+        )?
         .duration_since(SystemTime::UNIX_EPOCH)
-        .expect("Error calculating time of token expiry")
+        .ok()?
         .as_secs();
 
     Some(User {
+        identity: Some(Box::new(SessionIdentity {
+            issuer: claims.issuer().clone(),
+            subject: claims.subject().clone(),
+            nonce,
+        })),
+        username: claims.preferred_username()?.to_string(),
+        name: claims
+            .name()
+            .and_then(|n| n.get(None))
+            .map(|n| n.to_string()),
+        email: claims.email().map(|e| e.to_string()),
+        groups: claims.additional_claims().groups.clone(),
+        roles: claims.additional_claims().roles.clone(),
         oidc_token_expires_after,
-        oidc_refresh_token: token_response.refresh_token().map(|t| t.to_owned()),
-        ..logged_in_user
+        oidc_refresh_token: token_response
+            .refresh_token()
+            .cloned()
+            .or(previous_refresh_token),
     })
 }
 
@@ -692,6 +718,103 @@ mod tests {
             path_filter_strategy: PathFilterStrategy::Whitelist,
             secure_cookie: true,
         }
+    }
+
+    #[test]
+    fn refresh_rebuilds_session_from_verified_claims() {
+        use openidconnect::core::{CoreHmacKey, CoreIdToken};
+        use serde_json::json;
+
+        let metadata = serde_json::from_value::<CoreProviderMetadata>(json!({
+            "issuer": "https://issuer.example",
+            "authorization_endpoint": "https://issuer.example/authorize",
+            "jwks_uri": "https://issuer.example/keys",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["HS256"]
+        }))
+        .unwrap();
+        let client = ClientWithAdditionalClaims::from_provider_metadata(
+            metadata,
+            ClientId::new("client".into()),
+            Some(ClientSecret::new("test-secret".into())),
+        );
+        let identity = SessionIdentity {
+            issuer: IssuerUrl::new("https://issuer.example".into()).unwrap(),
+            subject: openidconnect::SubjectIdentifier::new("user".into()),
+            nonce: Nonce::new("original".into()),
+        };
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = json!({
+            "iss": "https://issuer.example", "sub": "user", "aud": "client",
+            "iat": now, "exp": now + 300, "preferred_username": "renamed",
+            "email": "new@example.com", "name": "New Name"
+        });
+        let refresh = |claims, replacement: Option<&str>| {
+            let token = CoreIdToken::new(
+                serde_json::from_value(claims).unwrap(),
+                &CoreHmacKey::new("test-secret"),
+                CoreJwsSigningAlgorithm::HmacSha256,
+                None,
+                None,
+            )
+            .unwrap();
+            let response = serde_json::from_value(json!({
+                "token_type": "Bearer", "access_token": "access", "id_token": token,
+                "refresh_token": replacement
+            }))
+            .unwrap();
+            user_from_token(
+                &client,
+                &response,
+                TokenGrant::Refresh(&identity, RefreshToken::new("old".into())),
+            )
+        };
+        let user = refresh(claims.clone(), None).unwrap();
+        assert_eq!(user.username, "renamed");
+        assert_eq!(user.name.as_deref(), Some("New Name"));
+        assert_eq!(user.email.as_deref(), Some("new@example.com"));
+        assert_eq!(user.groups, None);
+        assert_eq!(user.roles, None);
+        assert_eq!(user.oidc_refresh_token.unwrap().secret(), "old");
+        claims["nonce"] = json!("original");
+        assert_eq!(
+            refresh(claims.clone(), Some("new"))
+                .unwrap()
+                .oidc_refresh_token
+                .unwrap()
+                .secret(),
+            "new"
+        );
+        let mut no_username = claims.clone();
+        no_username
+            .as_object_mut()
+            .unwrap()
+            .remove("preferred_username");
+        assert!(refresh(no_username, None).is_none());
+        let mut wrong_audience = claims.clone();
+        wrong_audience["aud"] = json!("another-client");
+        assert!(refresh(wrong_audience, None).is_none());
+        claims["nonce"] = json!("wrong");
+        assert!(refresh(claims.clone(), None).is_none());
+        claims["nonce"] = json!("original");
+        claims["sub"] = json!("different-user");
+        assert!(refresh(claims, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_cookie_requires_login_at_expiry() {
+        let user = serde_json::from_value(serde_json::json!({
+            "username": "old", "groups": ["admin"], "oidc_token_expires_after": 0,
+            "oidc_refresh_token": "old"
+        }))
+        .unwrap();
+        assert!(handle_expired_token(&test_app_state(), user)
+            .await
+            .is_none());
     }
 
     fn forwarded_headers() -> HeaderMap {
