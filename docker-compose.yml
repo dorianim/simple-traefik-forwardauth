@@ -1,11 +1,10 @@
 services:
   traefik:
-    image: docker.io/library/traefik:v2.10
+    image: docker.io/library/traefik:v3.8
     command: --api.insecure=true --providers.docker --entrypoints.web.address=:80
     ports:
       - 8080:80
     volumes:
-      #- ./config:/etc/traefik
       - /var/run/docker.sock:/var/run/docker.sock
     labels:
       traefik.enable: true

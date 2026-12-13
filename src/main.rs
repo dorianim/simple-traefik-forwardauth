@@ -1,49 +1,91 @@
 use accept_header::Accept;
 use axum::extract::{FromRef, Query};
-use axum::extract::{Host, State};
+use axum::extract::{Request, State};
 use axum::http::header::ACCEPT;
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri};
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::response::{Redirect, Response};
 use axum::routing::get;
-use axum::{Extension, Router, ServiceExt};
+use axum::{Router, ServiceExt};
 use axum_extra::extract::cookie::{Cookie, Key, PrivateCookieJar, SameSite};
-use mime::Mime;
-use oauth2::reqwest::async_http_client;
 use oauth2::{
     EmptyExtraTokenFields, PkceCodeVerifier, RefreshToken, StandardErrorResponse,
     StandardTokenResponse,
 };
 use openidconnect::core::{
     CoreAuthDisplay, CoreAuthPrompt, CoreAuthenticationFlow, CoreErrorResponseType,
-    CoreGenderClaim, CoreJsonWebKey, CoreJsonWebKeyType, CoreJsonWebKeyUse,
-    CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm, CoreProviderMetadata,
-    CoreRevocableToken, CoreRevocationErrorResponse, CoreTokenIntrospectionResponse, CoreTokenType,
+    CoreGenderClaim, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
+    CoreProviderMetadata, CoreRevocableToken, CoreRevocationErrorResponse,
+    CoreTokenIntrospectionResponse, CoreTokenType,
 };
 use openidconnect::{
     AccessTokenHash, AdditionalClaims, AuthorizationCode, Client, ClientId, ClientSecret,
-    CsrfToken, IdTokenFields, IssuerUrl, Nonce, PkceCodeChallenge, RedirectUrl, Scope,
+    CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields, IssuerUrl, Nonce,
+    PkceCodeChallenge, RedirectUrl, Scope,
 };
-use openidconnect::{OAuth2TokenResponse, TokenResponse};
+use openidconnect::{JsonWebKey, JwsSigningAlgorithm, OAuth2TokenResponse, TokenResponse};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::net::SocketAddr;
-use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
 use tower_layer::Layer;
-use tracing::Span;
 
-const COOKIE_NAME: &'static str = "simple-traefik-forwardauth-state";
+const COOKIE_NAME: &str = "simple-traefik-forwardauth-state";
+
+struct ProxyHost(Authority);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ProxyHost {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, StatusCode> {
+        let header = |name| parts.headers.get(name).and_then(|v| v.to_str().ok());
+        let forwarded_host = header("forwarded")
+            .and_then(|value| value.split(',').next())
+            .and_then(|first| {
+                first.split(';').find_map(|param| {
+                    let (name, value) = param.split_once('=')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("host")
+                        .then(|| value.trim().trim_matches('"'))
+                })
+            });
+        let host = forwarded_host
+            .or_else(|| header("x-forwarded-host"))
+            .or_else(|| header("host"))
+            .or_else(|| parts.uri.authority().map(|a| a.as_str()))
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        parse_authority(host).map(Self)
+    }
+}
+
+fn parse_authority(host: &str) -> Result<Authority, StatusCode> {
+    if host.contains('@') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    host.parse().map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+fn forwarded_proto(headers: &HeaderMap) -> Result<&str, StatusCode> {
+    match headers.get("x-forwarded-proto").map(HeaderValue::as_bytes) {
+        None | Some(b"http") => Ok("http"),
+        Some(b"https") => Ok("https"),
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
 
 #[derive(Clone, Default)]
 enum PathFilterStrategy {
     #[default]
     Whitelist,
-    Balacklist,
+    Blacklist,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -60,7 +102,6 @@ type OidcTokenResponse = StandardTokenResponse<
         CoreGenderClaim,
         CoreJweContentEncryptionAlgorithm,
         CoreJwsSigningAlgorithm,
-        CoreJsonWebKeyType,
     >,
     CoreTokenType,
 >;
@@ -70,21 +111,24 @@ type ClientWithAdditionalClaims = Client<
     CoreAuthDisplay,
     CoreGenderClaim,
     CoreJweContentEncryptionAlgorithm,
-    CoreJwsSigningAlgorithm,
-    CoreJsonWebKeyType,
-    CoreJsonWebKeyUse,
     CoreJsonWebKey,
     CoreAuthPrompt,
     StandardErrorResponse<CoreErrorResponseType>,
     OidcTokenResponse,
-    CoreTokenType,
     CoreTokenIntrospectionResponse,
     CoreRevocableToken,
     CoreRevocationErrorResponse,
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointMaybeSet,
+    EndpointMaybeSet,
 >;
 
 #[derive(Clone)]
 struct AppState {
+    http_client: reqwest::Client,
     secret_key: Key,
     oidc_client: ClientWithAdditionalClaims,
     oidc_scopes: Vec<Scope>,
@@ -93,7 +137,6 @@ struct AppState {
     secure_cookie: bool,
 }
 
-// this impl tells `SignedCookieJar` how to access the key from our state
 impl FromRef<AppState> for Key {
     fn from_ref(state: &AppState) -> Self {
         state.secret_key.clone()
@@ -102,34 +145,15 @@ impl FromRef<AppState> for Key {
 
 #[tokio::main]
 async fn main() {
-    // initialize tracing
     tracing_subscriber::fmt::init();
-
     let state = AppState::new().await;
-
-    // build our application with a route
     let app = Router::new()
-        // `GET /` goes to `root`
-        .route("/", get(root))
-        .route("/*key", get(root))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        ))
+        .route("/", get(authenticate))
+        .route("/{*key}", get(authenticate))
         .route("/_oauth", get(oauth))
-        .layer(
-            TraceLayer::new_for_http()
-                .on_request(|request: &Request<_>, _span: &Span| {
-                    println!("Request {} {}", request.method(), request.uri());
-                })
-                .on_response(|_response: &Response, _latency: Duration, _span: &Span| {
-                    println!(
-                        "Response {}, {}ms",
-                        _response.status(),
-                        _latency.as_millis()
-                    );
-                }),
-        )
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
+            tracing::info_span!("request", method = %request.method(), path = request.uri().path())
+        }))
         .layer(CatchPanicLayer::new())
         .with_state(state);
 
@@ -138,8 +162,8 @@ async fn main() {
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 3759));
     tracing::debug!("listening on {}", addr);
-    axum::Server::bind(&addr)
-        .serve(app_with_forwarded_uri.into_make_service())
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    axum::serve(listener, app_with_forwarded_uri.into_make_service())
         .await
         .unwrap();
 }
@@ -173,12 +197,6 @@ struct OidcState {
     post_login_redirect_uri: String,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-enum LoggedInState {
-    User(User),
-    Whitelisted,
-}
-
 #[derive(Serialize, Deserialize)]
 enum UserState {
     LoggedIn(User),
@@ -191,97 +209,72 @@ struct OauthParameters {
     code: String,
 }
 
-#[axum_macros::debug_handler]
-async fn root(Extension(user_state): Extension<LoggedInState>) -> impl IntoResponse {
-    let headers = match user_state {
-        LoggedInState::User(current_user) => {
-            let mut headers = HeaderMap::new();
-            headers.append(
-                "x-forwarded-username",
-                HeaderValue::from_str(&current_user.username).unwrap(),
-            );
-            headers.append(
-                "x-forwarded-name",
-                HeaderValue::from_str(&current_user.name.unwrap_or("".to_owned())).unwrap(),
-            );
-            headers.append(
-                "x-forwarded-email",
-                HeaderValue::from_str(&current_user.email.unwrap_or("".to_owned())).unwrap(),
-            );
-            headers.append(
-                "x-forwarded-groups",
-                HeaderValue::from_str(&current_user.groups.unwrap_or_default().join("|")).unwrap(),
-            );
-            headers.append(
-                "x-forwarded-roles",
-                HeaderValue::from_str(&current_user.roles.unwrap_or_default().join("|")).unwrap(),
-            );
-            headers
-        }
-        LoggedInState::Whitelisted => HeaderMap::new(),
-    };
-
-    (headers, "Login OK")
-}
-
-async fn use_forwarded_uri<B>(
-    Host(host): Host,
-    mut request: Request<B>,
-    next: Next<B>,
-) -> Response {
-    let uri = request.headers().get("x-forwarded-uri").map(|h| {
-        Uri::from_str(h.to_str().unwrap()).expect("Error decoding value of x-forwarded-uri")
-    });
-
-    if uri.is_none() {
-        return next.run(request).await;
+fn forwarded_user_headers(user: &User) -> Result<HeaderMap, StatusCode> {
+    let groups = user.groups.as_deref().unwrap_or_default().join("|");
+    let roles = user.roles.as_deref().unwrap_or_default().join("|");
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("x-forwarded-username", user.username.as_str()),
+        ("x-forwarded-name", user.name.as_deref().unwrap_or_default()),
+        (
+            "x-forwarded-email",
+            user.email.as_deref().unwrap_or_default(),
+        ),
+        ("x-forwarded-groups", &groups),
+        ("x-forwarded-roles", &roles),
+    ] {
+        headers.insert(
+            name,
+            HeaderValue::from_str(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        );
     }
-
-    let uri = uri.unwrap();
-
-    let proto = request
-        .headers()
-        .get("x-forwarded-proto")
-        .map(|h| h.to_str().unwrap_or("http"))
-        .unwrap_or("http")
-        .to_owned();
-
-    request.uri_mut().clone_from(
-        &Uri::from_str(&format!(
-            "{proto}://{host}{}",
-            uri.path_and_query().map(|p| p.as_str()).unwrap_or("")
-        ))
-        .unwrap(),
-    );
-
-    next.run(request).await
+    Ok(headers)
 }
 
-#[axum_macros::debug_handler]
+async fn use_forwarded_uri(
+    ProxyHost(host): ProxyHost,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if let Some(value) = request.headers().get("x-forwarded-uri") {
+        let uri = Uri::try_from(value.as_bytes()).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let proto = forwarded_proto(request.headers())?;
+        *request.uri_mut() = Uri::builder()
+            .scheme(proto)
+            .authority(host)
+            .path_and_query(
+                uri.path_and_query()
+                    .cloned()
+                    .ok_or(StatusCode::BAD_REQUEST)?,
+            )
+            .build()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
+    Ok(next.run(request).await)
+}
+
 async fn oauth(
     jar: PrivateCookieJar,
     State(state): State<AppState>,
-    Host(host): Host,
+    ProxyHost(host): ProxyHost,
     headers: HeaderMap,
     Query(oauth_parameters): Query<OauthParameters>,
 ) -> Result<(PrivateCookieJar, Redirect), StatusCode> {
     let state_cookie = match jar.get(COOKIE_NAME) {
         Some(state_cookie) => state_cookie,
         None => {
-            print!("State cookie missing!");
-            return Ok((jar, redirect_to_public_root(&headers, &host)));
+            tracing::debug!("State cookie missing");
+            return Ok((jar, redirect_to_public_root(&headers, &host)?));
         }
     };
 
-    let state_cookie_value = state_cookie.value().to_string();
-
-    let user_state: UserState = match serde_json::from_str(&state_cookie_value) {
+    let user_state: UserState = match serde_json::from_str(state_cookie.value()) {
         Ok(user_state) => user_state,
         Err(_) => {
-            print!("State cookie invalid!");
+            tracing::debug!("State cookie invalid");
             return Ok((
                 jar.remove(state_cookie),
-                redirect_to_public_root(&headers, &host),
+                redirect_to_public_root(&headers, &host)?,
             ));
         }
     };
@@ -292,10 +285,10 @@ async fn oauth(
     };
 
     if !oauth_parameters.state.eq(oidc_state.csrf_token.secret()) {
-        print!("Invalid state!");
+        tracing::debug!("Invalid callback state");
         return Ok((
             jar.remove(state_cookie),
-            redirect_to_public_root(&headers, &host),
+            redirect_to_public_root(&headers, &host)?,
         ));
     }
 
@@ -303,11 +296,11 @@ async fn oauth(
 
     let token_response = oidc_client
         .exchange_code(AuthorizationCode::new(oauth_parameters.code.to_owned()))
-        // Set the PKCE code verifier.
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .set_pkce_verifier(oidc_state.pkce_verifier)
-        .request_async(async_http_client)
+        .request_async(&state.http_client)
         .await
-        .expect("Error getting token response");
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
 
     let logged_in_user = user_from_token(
         &oidc_client,
@@ -316,7 +309,7 @@ async fn oauth(
     )
     .ok_or(StatusCode::UNAUTHORIZED)?;
 
-    println!("User {} logged in successfully!", logged_in_user.username);
+    tracing::info!("Login succeeded");
 
     Ok((
         set_state_cookie(
@@ -328,139 +321,90 @@ async fn oauth(
     ))
 }
 
-fn redirect_to_public_root(headers: &HeaderMap, host: &str) -> Redirect {
-    let host = headers
+fn redirect_to_public_root(headers: &HeaderMap, host: &Authority) -> Result<Redirect, StatusCode> {
+    let forwarded = headers
         .get("x-forwarded-host")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or(host);
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("http");
-
-    Redirect::to(&format!("{proto}://{host}/"))
+        .and_then(|v| v.to_str().ok())
+        .map(parse_authority)
+        .transpose()?;
+    let host = forwarded.as_ref().unwrap_or(host);
+    let proto = forwarded_proto(headers)?;
+    Ok(Redirect::to(&format!("{proto}://{host}/")))
 }
 
-async fn auth_middleware<B>(
-    cookie_jar: PrivateCookieJar,
+async fn authenticate(
+    jar: PrivateCookieJar,
     State(state): State<AppState>,
-    Host(host): Host,
-    mut request: Request<B>,
-    next: Next<B>,
-) -> Result<(PrivateCookieJar, Response), Result<(PrivateCookieJar, Redirect), StatusCode>> {
+    ProxyHost(host): ProxyHost,
+    request: Request,
+) -> Result<Response, StatusCode> {
     if path_is_whitelisted(&state, request.uri().path()) {
-        request.extensions_mut().insert(LoggedInState::Whitelisted);
-        return Ok((cookie_jar, next.run(request).await));
+        return Ok("Login OK".into_response());
     }
 
-    let logged_in_user = get_logged_in_user(&cookie_jar).await;
-    if logged_in_user.is_none() {
-        return Err(handle_unauthorized_request(state, request, cookie_jar, host).await);
-    }
-
-    let mut logged_in_user = logged_in_user.unwrap();
-
-    let token_valid_for = i128::from(logged_in_user.oidc_token_expires_after)
-        - i128::from(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .expect("Error getting system time")
-                .as_secs(),
-        );
-
-    if token_valid_for < 0 {
-        println!("Token of user {} is expired!", logged_in_user.username);
-        let updated_user = handle_expired_token(&state, logged_in_user).await;
-        if updated_user.is_none() {
-            return Err(handle_unauthorized_request(state, request, cookie_jar, host).await);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .as_secs();
+    let user = match get_logged_in_user(&jar) {
+        Some(user) if now > user.oidc_token_expires_after => {
+            let refreshed = handle_expired_token(&state, user).await;
+            if refreshed.is_some() {
+                tracing::info!("Session refreshed");
+            }
+            refreshed
         }
-
-        logged_in_user = updated_user.unwrap();
-        println!("Got new token for user {}!", logged_in_user.username);
-    } else {
-        println!(
-            "Token of user {} is valid for {}s",
-            logged_in_user.username, token_valid_for
-        );
-    }
-
-    let user_state = UserState::LoggedIn(logged_in_user.to_owned());
-    let cookie_jar = set_state_cookie(cookie_jar, &user_state, state.secure_cookie);
-    request
-        .extensions_mut()
-        .insert(LoggedInState::User(logged_in_user));
-
-    return Ok((cookie_jar, next.run(request).await));
+        user => user,
+    };
+    let Some(user) = user else {
+        return Ok(handle_unauthorized_request(state, request, jar, host)?.into_response());
+    };
+    let headers = forwarded_user_headers(&user)?;
+    let jar = set_state_cookie(jar, &UserState::LoggedIn(user), state.secure_cookie);
+    Ok((jar, headers, "Login OK").into_response())
 }
 
 fn path_is_whitelisted(state: &AppState, path: &str) -> bool {
-    if state.path_filter_regex.is_none() {
-        return false;
-    }
-
-    let regex_matches = state.path_filter_regex.clone().unwrap().is_match(path);
-
-    match state.path_filter_strategy {
-        PathFilterStrategy::Balacklist => !regex_matches,
-        PathFilterStrategy::Whitelist => regex_matches,
-    }
+    state
+        .path_filter_regex
+        .as_ref()
+        .is_some_and(|regex| match state.path_filter_strategy {
+            PathFilterStrategy::Whitelist => regex.is_match(path),
+            PathFilterStrategy::Blacklist => !regex.is_match(path),
+        })
 }
 
-async fn get_logged_in_user(cookie_jar: &PrivateCookieJar) -> Option<User> {
-    let state_cookie = cookie_jar.get(COOKIE_NAME);
-
-    if state_cookie.is_none() {
-        return None;
-    }
-
-    let user_state = serde_json::from_str::<UserState>(state_cookie.unwrap().value());
-
-    if user_state.is_err() {
-        return None;
-    }
-
-    match user_state.unwrap() {
-        UserState::LoggedOut(_) => return None,
+fn get_logged_in_user(cookie_jar: &PrivateCookieJar) -> Option<User> {
+    let state_cookie = cookie_jar.get(COOKIE_NAME)?;
+    match serde_json::from_str::<UserState>(state_cookie.value()).ok()? {
+        UserState::LoggedOut(_) => None,
         UserState::LoggedIn(s) => Some(s),
     }
 }
 
-async fn handle_unauthorized_request<B>(
+fn handle_unauthorized_request(
     state: AppState,
-    request: Request<B>,
+    request: Request,
     cookie_jar: PrivateCookieJar,
-    host: String,
+    host: Authority,
 ) -> Result<(PrivateCookieJar, Redirect), StatusCode> {
-    let accept_header = request
+    let accepts_html = request
         .headers()
         .get(ACCEPT)
-        .map(|v| v.to_str().unwrap())
-        .unwrap_or("");
-
-    let accept_header: Accept = accept_header.parse().unwrap_or(Accept {
-        wildcard: None,
-        types: Vec::new(),
-    });
-
-    let accept_types_to_redirect = vec![Mime::from_str("text/html").unwrap()];
-    let should_redirect = accept_header.negotiate(&accept_types_to_redirect).is_ok();
-
-    if !should_redirect {
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.parse::<Accept>().ok())
+        .is_some_and(|accept| accept.negotiate(&[mime::TEXT_HTML]).is_ok());
+    if !accepts_html {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let proto = request
-        .headers()
-        .get("x-forwarded-proto")
-        .map(|h| h.to_str().unwrap_or("http"))
-        .unwrap_or("http");
-
+    let proto = forwarded_proto(request.headers())?;
     let redirect_url = format!("{proto}://{host}/_oauth");
 
     let (redirect, oidc_state) = create_oidc_redirect(
         state.oidc_client,
         state.oidc_scopes,
-        RedirectUrl::new(redirect_url).expect("Error parsing redirect_url"),
+        RedirectUrl::new(redirect_url).map_err(|_| StatusCode::BAD_REQUEST)?,
         request.uri().to_string(),
     );
 
@@ -470,7 +414,7 @@ async fn handle_unauthorized_request<B>(
         state.secure_cookie,
     );
 
-    return Ok((updated_jar, redirect));
+    Ok((updated_jar, redirect))
 }
 
 async fn handle_expired_token(state: &AppState, logged_in_user: User) -> Option<User> {
@@ -479,7 +423,8 @@ async fn handle_expired_token(state: &AppState, logged_in_user: User) -> Option<
     let response = state
         .oidc_client
         .exchange_refresh_token(&refresh_token)
-        .request_async(async_http_client)
+        .ok()?
+        .request_async(&state.http_client)
         .await
         .ok()?;
 
@@ -507,8 +452,8 @@ fn user_from_token(
         TokenGrant::Refresh(identity, refresh_token) => {
             // A refreshed ID token may omit the original nonce.
             let verify_nonce = |nonce: Option<&Nonce>| match nonce {
-                Some(nonce) if nonce != &identity.nonce => Err("nonce mismatch".to_owned()),
-                _ => Ok(()),
+                Some(nonce) => openidconnect::NonceVerifier::verify(&identity.nonce, Some(nonce)),
+                None => Ok(()),
             };
             let claims = id_token.claims(&verifier, verify_nonce).ok()?;
             if claims.subject() != &identity.subject || claims.issuer() != &identity.issuer {
@@ -517,21 +462,24 @@ fn user_from_token(
             (claims, identity.nonce.clone(), Some(refresh_token))
         }
     };
-    if let Some(party) = claims.authorized_party() {
-        if !claims
+    if let Some(party) = claims.authorized_party()
+        && !claims
             .audiences()
             .iter()
             .any(|aud| aud.as_str() == party.as_str())
-        {
-            return None;
-        }
+    {
+        return None;
     }
     if let Some(expected) = claims.access_token_hash() {
-        let actual = AccessTokenHash::from_token(
-            token_response.access_token(),
-            &id_token.signing_alg().ok()?,
-        )
-        .ok()?;
+        let alg = id_token.signing_alg().ok()?;
+        // HMAC signatures were verified with the client secret above. The at_hash
+        // digest only needs the key type, and the issuer's JWKS has no shared key.
+        let key = if alg.uses_shared_secret() {
+            &CoreJsonWebKey::new_symmetric(Vec::new())
+        } else {
+            id_token.signing_key(&verifier).ok()?
+        };
+        let actual = AccessTokenHash::from_token(token_response.access_token(), alg, key).ok()?;
         if actual != *expected {
             return None;
         }
@@ -541,7 +489,7 @@ fn user_from_token(
         .checked_add(
             token_response
                 .expires_in()
-                .unwrap_or(Duration::new(60 * 30, 0)),
+                .unwrap_or(Duration::from_secs(30 * 60)),
         )?
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()?
@@ -577,25 +525,16 @@ fn create_oidc_redirect(
 ) -> (Redirect, OidcState) {
     let client = client.set_redirect_uri(redirect_url.to_owned());
 
-    // Generate a PKCE challenge.
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-    pkce_verifier.secret();
 
-    // Generate the full authorization URL.
-    let mut auth_request = client
+    let auth_request = client
         .authorize_url(
             CoreAuthenticationFlow::AuthorizationCode,
             CsrfToken::new_random,
             Nonce::new_random,
         )
-        // Set the PKCE code challenge.
-        .set_pkce_challenge(pkce_challenge);
-
-    for scope in scopes {
-        auth_request = auth_request
-            // Set the desired scopes.
-            .add_scope(scope);
-    }
+        .set_pkce_challenge(pkce_challenge)
+        .add_scopes(scopes);
 
     let (auth_url, csrf_token, nonce) = auth_request.url();
 
@@ -618,10 +557,17 @@ impl AppState {
                 .expect("Invalid SECRET_KEY format");
         let secret_key = Key::try_from(secret_key_data).expect("Invalid SECRET_KEY format");
 
+        let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("Error creating OIDC HTTP client");
+
         let provider_metadata = CoreProviderMetadata::discover_async(
             IssuerUrl::new(env::var("OIDC_ISSUER_URL").expect("OIDC_ISSUER_URL must be set"))
                 .expect("OIDC_ISSUER_URL is invalid"),
-            async_http_client,
+            &http_client,
         )
         .await
         .unwrap();
@@ -629,28 +575,25 @@ impl AppState {
         let oidc_client = ClientWithAdditionalClaims::from_provider_metadata(
             provider_metadata,
             ClientId::new(env::var("OIDC_CLIENT_ID").expect("OIDC_CLIENT_ID must be set")),
-            env::var("OIDC_CLIENT_SECRET")
-                .map(|s| Some(ClientSecret::new(s)))
-                .unwrap_or(None),
+            env::var("OIDC_CLIENT_SECRET").ok().map(ClientSecret::new),
         );
 
         let oidc_scopes = env::var("OIDC_SCOPES")
             .unwrap_or("profile,email".to_owned())
-            .to_string()
-            .split(",")
+            .split(',')
             .map(|s| Scope::new(s.to_owned()))
             .collect::<Vec<Scope>>();
 
         let path_filter_regex = env::var("PATH_FILTER_REGEX")
-            .map(|r| Some(Regex::new(r.as_str()).expect("Invalid PATH_FILTER_REGEX")))
-            .unwrap_or(None);
+            .ok()
+            .map(|r| Regex::new(&r).expect("Invalid PATH_FILTER_REGEX"));
 
         let path_filter_strategy = match env::var("PATH_FILTER_STRATEGY")
             .unwrap_or("Whitelist".to_owned())
             .as_str()
         {
             "Whitelist" => PathFilterStrategy::Whitelist,
-            "Blacklist" => PathFilterStrategy::Balacklist,
+            "Blacklist" => PathFilterStrategy::Blacklist,
             _ => panic!("Invalid PATH_FILTER_STRATEGY: use Whitelist or Blacklist"),
         };
 
@@ -663,6 +606,7 @@ impl AppState {
             .unwrap_or(false);
 
         AppState {
+            http_client,
             secret_key,
             oidc_client,
             oidc_scopes,
@@ -674,45 +618,49 @@ impl AppState {
 }
 
 fn set_state_cookie(
-    mut cookie_jar: PrivateCookieJar,
+    cookie_jar: PrivateCookieJar,
     user_state: &UserState,
     secure: bool,
 ) -> PrivateCookieJar {
-    let mut new_cookie = Cookie::new(
-        COOKIE_NAME,
-        serde_json::to_string(user_state).expect("Error encoding oidc_state"),
-    );
-
-    new_cookie.set_same_site(SameSite::Lax);
-    new_cookie.set_http_only(true);
-    new_cookie.set_secure(secure);
-    new_cookie.set_path("/");
-
-    if let Some(state_cookie) = cookie_jar.get(COOKIE_NAME) {
-        cookie_jar = cookie_jar.remove(state_cookie);
-    }
-
-    cookie_jar.add(new_cookie)
+    let value = serde_json::to_string(user_state).expect("Error encoding session state");
+    cookie_jar.add(
+        Cookie::build((COOKIE_NAME, value))
+            .same_site(SameSite::Lax)
+            .http_only(true)
+            .secure(secure)
+            .path("/")
+            .build(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
-    use openidconnect::{AuthUrl, JsonWebKeySet};
+    use serde_json::json;
+
+    fn test_client() -> ClientWithAdditionalClaims {
+        let metadata = serde_json::from_value::<CoreProviderMetadata>(json!({
+            "issuer": "https://issuer.example",
+            "authorization_endpoint": "https://issuer.example/authorize",
+            "jwks_uri": "https://issuer.example/keys",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["HS256"]
+        }))
+        .unwrap();
+        ClientWithAdditionalClaims::from_provider_metadata(
+            metadata,
+            ClientId::new("client".into()),
+            Some(ClientSecret::new("test-secret".into())),
+        )
+    }
 
     fn test_app_state() -> AppState {
         AppState {
             secret_key: Key::generate(),
-            oidc_client: ClientWithAdditionalClaims::new(
-                ClientId::new("client".to_owned()),
-                None,
-                IssuerUrl::new("https://issuer.example".to_owned()).unwrap(),
-                AuthUrl::new("https://issuer.example/authorize".to_owned()).unwrap(),
-                None,
-                None,
-                JsonWebKeySet::new(Vec::new()),
-            ),
+            http_client: reqwest::Client::new(),
+            oidc_client: test_client(),
             oidc_scopes: Vec::new(),
             path_filter_regex: None,
             path_filter_strategy: PathFilterStrategy::Whitelist,
@@ -723,22 +671,8 @@ mod tests {
     #[test]
     fn refresh_rebuilds_session_from_verified_claims() {
         use openidconnect::core::{CoreHmacKey, CoreIdToken};
-        use serde_json::json;
 
-        let metadata = serde_json::from_value::<CoreProviderMetadata>(json!({
-            "issuer": "https://issuer.example",
-            "authorization_endpoint": "https://issuer.example/authorize",
-            "jwks_uri": "https://issuer.example/keys",
-            "response_types_supported": ["code"],
-            "subject_types_supported": ["public"],
-            "id_token_signing_alg_values_supported": ["HS256"]
-        }))
-        .unwrap();
-        let client = ClientWithAdditionalClaims::from_provider_metadata(
-            metadata,
-            ClientId::new("client".into()),
-            Some(ClientSecret::new("test-secret".into())),
-        );
+        let client = test_client();
         let identity = SessionIdentity {
             issuer: IssuerUrl::new("https://issuer.example".into()).unwrap(),
             subject: openidconnect::SubjectIdentifier::new("user".into()),
@@ -758,7 +692,7 @@ mod tests {
                 serde_json::from_value(claims).unwrap(),
                 &CoreHmacKey::new("test-secret"),
                 CoreJwsSigningAlgorithm::HmacSha256,
-                None,
+                Some(&oauth2::AccessToken::new("access".into())),
                 None,
             )
             .unwrap();
@@ -812,9 +746,50 @@ mod tests {
             "oidc_refresh_token": "old"
         }))
         .unwrap();
-        assert!(handle_expired_token(&test_app_state(), user)
-            .await
-            .is_none());
+        assert!(
+            handle_expired_token(&test_app_state(), user)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_host_respects_header_precedence_and_rejects_malformed_authorities() {
+        use axum::extract::FromRequestParts;
+        let (mut parts, _) = Request::builder()
+            .uri("http://uri.example:8443/path")
+            .header("host", "host.example")
+            .header("x-forwarded-host", "proxy.example")
+            .header(
+                "forwarded",
+                r#"for=127.0.0.1;host="public.example:443",host=second.example"#,
+            )
+            .body(())
+            .unwrap()
+            .into_parts();
+        for (expected, remove) in [
+            ("public.example:443", "forwarded"),
+            ("proxy.example", "x-forwarded-host"),
+            ("host.example", "host"),
+            ("uri.example:8443", "host"),
+        ] {
+            assert_eq!(
+                ProxyHost::from_request_parts(&mut parts, &())
+                    .await
+                    .unwrap()
+                    .0
+                    .as_str(),
+                expected
+            );
+            parts.headers.remove(remove);
+        }
+        parts
+            .headers
+            .insert("host", HeaderValue::from_static("bad/path"));
+        assert!(matches!(
+            ProxyHost::from_request_parts(&mut parts, &()).await,
+            Err(StatusCode::BAD_REQUEST)
+        ));
     }
 
     fn forwarded_headers() -> HeaderMap {
@@ -843,7 +818,7 @@ mod tests {
         let (_, redirect) = oauth(
             PrivateCookieJar::new(Key::generate()),
             State(test_app_state()),
-            Host("auth.internal:3759".to_owned()),
+            ProxyHost("auth.internal:3759".parse().unwrap()),
             forwarded_headers(),
             Query(OauthParameters {
                 state: "state".to_owned(),
@@ -875,7 +850,7 @@ mod tests {
         let (_, redirect) = oauth(
             jar,
             State(test_app_state()),
-            Host("auth.internal:3759".to_owned()),
+            ProxyHost("auth.internal:3759".parse().unwrap()),
             forwarded_headers(),
             Query(OauthParameters {
                 state: "wrong-state".to_owned(),

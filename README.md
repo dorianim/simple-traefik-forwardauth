@@ -1,58 +1,16 @@
 # simple-traefik-forwardauth
-OpenID connect [Traefik forward authentication](https://doc.traefik.io/traefik/middlewares/http/forwardauth) provider. As simple as it can be.
+OpenID Connect authentication for services behind Traefik. [Traefik ForwardAuth documentation](https://doc.traefik.io/traefik/middlewares/http/forwardauth)
 
-`docker-compose.yml` configuration example:
-```yaml
-version: "3"
-services:
-  traefik:
-    image: docker.io/library/traefik:v2.10
-    command: --api.insecure=true --providers.docker --entrypoints.web.address=:80
-    ports:
-      - 8080:80
-    volumes:
-      #- ./config:/etc/traefik
-      - /var/run/docker.sock:/var/run/docker.sock
-    labels:
-      traefik.enable: true
-      traefik.http.routers.dashboard.rule: Host(`dash.localhost`)
-      traefik.http.routers.dashboard.service: api@internal
-      traefik.http.routers.dashboard.entrypoints: web
-
-  whoami:
-    image: docker.io/traefik/whoami
-    labels:
-      traefik.enable: true
-      traefik.http.routers.whoami.rule: Host(`localhost`)
-      traefik.http.routers.whoami.entrypoints: web
-      traefik.http.routers.whoami.middlewares: simple-forwardauth
-
-  simple-forwardauth:
-    image: ghcr.io/dorianim/simple-traefik-forwardauth
-    environment:
-      # generate with `hexdump -vn64 -e'16/4 "%08X" 1 "\n"' /dev/random`
-      SECRET_KEY=4F9H...
-      OIDC_ISSUER_URL=https://kecloak.example.com/realms/example
-      OIDC_CLIENT_ID=example
-      OIDC_CLIENT_SECRET=super-secret
-      #PATH_FILTER_REGEX='/test'
-      #PATH_FILTER_STRATEGY=Blacklist
-      #COOKIE_INSECURE=true
-    labels:
-      traefik.enable: true
-      traefik.http.middlewares.simple-forwardauth.forwardauth.address: http://simple-forwardauth:3759
-      traefik.http.middlewares.simple-forwardauth.forwardauth.authResponseHeaders: x-forwarded-username,x-forwarded-name,x-forwarded-email,x-forwarded-groups,x-forwarded-roles
-      traefik.http.middlewares.simple-forwardauth.forwardauth.addAuthCookiesToResponse: simple-traefik-forwardauth-state
-```
+For a local example, copy `.env.example` to `.env`, generate a session key with `openssl rand -hex 64`, and enter your OIDC settings. For the example’s local HTTP endpoint, set `COOKIE_INSECURE=true`. The example runs with `docker compose up --build`. [Compose configuration](docker-compose.yml)
 
 ## Config options
 
-- `SECRET_KEY` (**required**): 64-bit random key encoded in hex. Generate with `hexdump -vn64 -e'16/4 "%08X" 1 "\n"' /dev/random`
+- `SECRET_KEY` (**required**): 64 random bytes encoded in hex. Generate with `openssl rand -hex 64`.
 - `OIDC_ISSUER_URL` (**required**): issuer URL of your identity provider
 - `OIDC_CLIENT_ID` (**required**): ID of your client
-- `OIDC_CLIENT_SECRET` (**required**): secret of your client
+- `OIDC_CLIENT_SECRET` is the secret for a confidential client. Omit it for a public client.
 - `OIDC_SCOPES`: scopes to request, defaults to `profile,email`
-- `PATH_FILTER_REGEX`: a regex to filter pathts to black/white list, defaults to empty
+- `PATH_FILTER_REGEX`: a regex matched against the request path, defaults to empty
 - `PATH_FILTER_STRATEGY`: can be `Blacklist` or `Whitelist`, defaults to `Whitelist`
 - `COOKIE_INSECURE`: set to `true` to send the login cookie without the `Secure` attribute, for browsers that reach Traefik over plain HTTP. Defaults to `false`: browsers only send the cookie over HTTPS
 
@@ -62,12 +20,19 @@ The following headers are provided to be forwarded to the protected application:
 - `x-forwarded-username`: `preferred_username`-claim
 - `x-forwarded-name`: `name`-claim
 - `x-forwarded-email`: `email`-claim
-- `x-forwarded-groups`: `groups`-claim, groups are seperated by pipes (`|`)
-- `x-forwarded-roles`: `roles`-claim, roles are seperated by pipes (`|`)
+- `x-forwarded-groups`: `groups`-claim, groups are separated by pipes (`|`)
+- `x-forwarded-roles`: `roles`-claim, roles are separated by pipes (`|`)
 
 ## Token renewal
 
 When the access token expires, the provider must return a fresh, signed ID token with `preferred_username` for the same user. The session takes its name, email, groups and roles from that token. Omitted claims clear the corresponding forwarded headers. If the ID token is missing or fails validation, the user must sign in again.
+
+## Dependency security
+
+The December 2026 lockfile audit reports two remaining advisories.
+
+- `rsa 0.9.10` (RUSTSEC-2023-0071). The timing attack requires RSA private-key operations. During login and refresh, this service uses the issuer’s public keys to verify ID token signatures. The issuer holds the signing key. OpenID Connect 4.1 requires `rsa ^0.9.2`, which excludes the patched 0.10 series. A compatible upstream release is needed to clear the alert. [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) · [OpenID Connect dependencies](https://docs.rs/crate/openidconnect/4.1.0)
+- `chrono 0.4.46` (RUSTSEC-2026-0543). OpenID Connect uses Chrono when checking ID token timestamps, and OAuth2 also depends on it. RustSec flags the crate as unmaintained and lists no specific vulnerability or patched version. Removing it requires an upstream dependency change. [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
 
 ## Note
 

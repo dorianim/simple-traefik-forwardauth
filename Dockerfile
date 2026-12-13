@@ -2,12 +2,12 @@ FROM rust:1.98-alpine AS build
 
 WORKDIR /build
 COPY . .
-ENV RUSTFLAGS='-C target-feature=+crt-static' 
+ENV RUSTFLAGS='-C target-feature=+crt-static'
 
-RUN apk add --no-cache build-base pkgconfig openssl-dev ca-certificates
-RUN echo $(rustup show | head -n 1 | awk '{print $NF}') > /platform
-RUN cargo build --release --target $(cat /platform) --bin simple-traefik-forwardauth
-RUN mv target/$(cat /platform)/release/simple-traefik-forwardauth simple-traefik-forwardauth
+RUN apk add --no-cache build-base ca-certificates
+RUN target="$(rustc -vV | sed -n 's/^host: //p')" && \
+    cargo build --locked --release --target "$target" && \
+    cp "target/$target/release/simple-traefik-forwardauth" /build/simple-traefik-forwardauth
 
 FROM scratch
 COPY --from=build \
