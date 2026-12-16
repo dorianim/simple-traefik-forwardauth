@@ -223,10 +223,15 @@ fn forwarded_user_headers(user: &User) -> Result<HeaderMap, StatusCode> {
         ("x-forwarded-groups", &groups),
         ("x-forwarded-roles", &roles),
     ] {
-        headers.insert(
-            name,
-            HeaderValue::from_str(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        );
+        // The string constructor only accepts ASCII. Preserve UTF-8 claim bytes.
+        let value = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
+            tracing::error!(
+                header = name,
+                "OIDC claim contains invalid HTTP header bytes"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        headers.insert(name, value);
     }
     Ok(headers)
 }
@@ -737,6 +742,46 @@ mod tests {
         claims["nonce"] = json!("original");
         claims["sub"] = json!("different-user");
         assert!(refresh(claims, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn authenticated_requests_preserve_utf8_claims_and_reject_invalid_headers() {
+        let state = test_app_state();
+        let mut user: User = serde_json::from_value(json!({
+            "username": "jörg", "name": "Jörg Müller", "email": "jörg@example.com",
+            "groups": ["Büro", "東京"], "roles": ["Éditeur", "Gast"],
+            "oidc_token_expires_after": u64::MAX
+        }))
+        .unwrap();
+        let request = |user| {
+            let jar = set_state_cookie(
+                PrivateCookieJar::new(state.secret_key.clone()),
+                &UserState::LoggedIn(user),
+                true,
+            );
+            authenticate(
+                jar,
+                State(state.clone()),
+                ProxyHost("public.example".parse().unwrap()),
+                Request::default(),
+            )
+        };
+        let response = request(user.clone()).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        for (header, expected) in [
+            ("x-forwarded-username", "jörg"),
+            ("x-forwarded-name", "Jörg Müller"),
+            ("x-forwarded-email", "jörg@example.com"),
+            ("x-forwarded-groups", "Büro|東京"),
+            ("x-forwarded-roles", "Éditeur|Gast"),
+        ] {
+            assert_eq!(response.headers()[header].as_bytes(), expected.as_bytes());
+        }
+
+        user.name = Some("Invalid\r\nX-Extra: value".into());
+        let response = request(user).await.into_response();
+        assert!(response.status().is_server_error());
+        assert!(!response.headers().contains_key("x-forwarded-username"));
     }
 
     #[tokio::test]
