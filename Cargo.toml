@@ -21,4 +21,3 @@ oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 tower-http = { version = "0.6", features = ["catch-panic", "trace"] }
 tower-layer = "0.3.2"
 regex = "1.9.5"
-time = "0.3"
