@@ -13,6 +13,7 @@ For a local example, copy `.env.example` to `.env`, generate a session key with 
 - `PATH_FILTER_REGEX`: a regex matched against the request path, defaults to empty
 - `PATH_FILTER_STRATEGY`: can be `Blacklist` or `Whitelist`, defaults to `Whitelist`
 - `COOKIE_INSECURE`: set to `true` to send the login cookie without the `Secure` attribute, for browsers that reach Traefik over plain HTTP. Defaults to `false`: browsers only send the cookie over HTTPS
+- `COOKIE_MAX_AGE`: how long browsers keep the login cookie, in seconds, e.g. `2592000` for 30 days. Unset by default: browsers drop the cookie when they close. To renew it on use, list it in `addAuthCookiesToResponse` as in the [Compose configuration](docker-compose.yml)
 
 ## Auth response headers
 
