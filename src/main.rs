@@ -136,7 +136,7 @@ struct AppState {
     path_filter_regex: Option<Regex>,
     path_filter_strategy: PathFilterStrategy,
     secure_cookie: bool,
-    cookie_max_age: Option<time::Duration>,
+    cookie_max_age: Option<Duration>,
 }
 
 impl FromRef<AppState> for Key {
@@ -636,26 +636,27 @@ impl AppState {
     }
 }
 
-fn parse_cookie_max_age(value: &str) -> Option<time::Duration> {
+fn parse_cookie_max_age(value: &str) -> Option<Duration> {
     let seconds = value.parse::<NonZeroU32>().ok()?;
-    Some(time::Duration::seconds(seconds.get().into()))
+    Some(Duration::from_secs(seconds.get().into()))
 }
 
 fn set_state_cookie(
     cookie_jar: PrivateCookieJar,
     user_state: &UserState,
     secure: bool,
-    max_age: Option<time::Duration>,
+    max_age: Option<Duration>,
 ) -> PrivateCookieJar {
     let value = serde_json::to_string(user_state).expect("Error encoding session state");
     let mut cookie = Cookie::build((COOKIE_NAME, value))
         .same_site(SameSite::Lax)
         .http_only(true)
         .secure(secure)
-        .path("/")
-        .build();
+        .path("/");
     // Without a max age, browsers drop the cookie when they close.
-    cookie.set_max_age(max_age);
+    if let Some(max_age) = max_age {
+        cookie = cookie.max_age(max_age.try_into().expect("Cookie max age out of range"));
+    }
     cookie_jar.add(cookie)
 }
 
