@@ -30,7 +30,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
@@ -136,7 +135,7 @@ struct AppState {
     path_filter_regex: Option<Regex>,
     path_filter_strategy: PathFilterStrategy,
     secure_cookie: bool,
-    cookie_max_age: Option<Duration>,
+    cookie_max_age: Duration,
 }
 
 impl FromRef<AppState> for Key {
@@ -425,7 +424,7 @@ fn handle_unauthorized_request(
         cookie_jar,
         &UserState::LoggedOut(oidc_state),
         state.secure_cookie,
-        None,
+        Duration::ZERO,
     );
 
     Ok((updated_jar, redirect))
@@ -619,9 +618,12 @@ impl AppState {
             })
             .unwrap_or(false);
 
-        let cookie_max_age = env::var("COOKIE_MAX_AGE").ok().map(|v| {
-            parse_cookie_max_age(&v).expect("Invalid COOKIE_MAX_AGE: use seconds above 0")
-        });
+        let cookie_max_age = env::var("COOKIE_MAX_AGE")
+            .map(|v| {
+                v.parse::<u32>()
+                    .expect("Invalid COOKIE_MAX_AGE: use a number of seconds")
+            })
+            .unwrap_or(30 * 24 * 60 * 60);
 
         AppState {
             http_client,
@@ -631,21 +633,16 @@ impl AppState {
             path_filter_regex,
             path_filter_strategy,
             secure_cookie,
-            cookie_max_age,
+            cookie_max_age: Duration::from_secs(cookie_max_age.into()),
         }
     }
-}
-
-fn parse_cookie_max_age(value: &str) -> Option<Duration> {
-    let seconds = value.parse::<NonZeroU32>().ok()?;
-    Some(Duration::from_secs(seconds.get().into()))
 }
 
 fn set_state_cookie(
     cookie_jar: PrivateCookieJar,
     user_state: &UserState,
     secure: bool,
-    max_age: Option<Duration>,
+    max_age: Duration,
 ) -> PrivateCookieJar {
     let value = serde_json::to_string(user_state).expect("Error encoding session state");
     let mut cookie = Cookie::build((COOKIE_NAME, value))
@@ -653,8 +650,8 @@ fn set_state_cookie(
         .http_only(true)
         .secure(secure)
         .path("/");
-    // Without a max age, browsers drop the cookie when they close.
-    if let Some(max_age) = max_age {
+    // Max-Age=0 would delete the cookie; without the attribute it lasts until the browser closes.
+    if !max_age.is_zero() {
         cookie = cookie.max_age(max_age.try_into().expect("Cookie max age out of range"));
     }
     cookie_jar.add(cookie)
@@ -692,7 +689,7 @@ mod tests {
             path_filter_regex: None,
             path_filter_strategy: PathFilterStrategy::Whitelist,
             secure_cookie: true,
-            cookie_max_age: None,
+            cookie_max_age: Duration::from_secs(60),
         }
     }
 
@@ -781,7 +778,7 @@ mod tests {
                 PrivateCookieJar::new(state.secret_key.clone()),
                 &UserState::LoggedIn(user),
                 true,
-                None,
+                Duration::ZERO,
             );
             authenticate(
                 jar,
@@ -801,6 +798,8 @@ mod tests {
         ] {
             assert_eq!(response.headers()[header].as_bytes(), expected.as_bytes());
         }
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        assert!(cookie.contains("Max-Age=60"));
 
         user.name = Some("Invalid\r\nX-Extra: value".into());
         let response = request(user).await.into_response();
@@ -808,51 +807,22 @@ mod tests {
         assert!(!response.headers().contains_key("x-forwarded-username"));
     }
 
-    #[tokio::test]
-    async fn only_login_cookies_carry_the_configured_max_age() {
-        let user: User = serde_json::from_value(json!({
-            "username": "user", "oidc_token_expires_after": u64::MAX
-        }))
-        .unwrap();
-        let set_cookie = |user: Option<User>, max_age| {
-            let state = AppState {
-                cookie_max_age: max_age,
-                ..test_app_state()
-            };
-            let jar = PrivateCookieJar::new(state.secret_key.clone());
-            let jar = match user {
-                Some(user) => set_state_cookie(jar, &UserState::LoggedIn(user), true, None),
-                None => jar,
-            };
-            let request = Request::builder()
-                .header("accept", "text/html")
-                .header("x-forwarded-proto", "https")
-                .body(axum::body::Body::empty())
-                .unwrap();
-            async move {
-                let host = ProxyHost("public.example".parse().unwrap());
-                let response = authenticate(jar, State(state), host, request)
-                    .await
-                    .into_response();
-                response.headers()["set-cookie"]
-                    .to_str()
-                    .unwrap()
-                    .to_owned()
-            }
-        };
-        let max_age = parse_cookie_max_age("2592000");
-
-        let logged_in = set_cookie(Some(user.clone()), max_age).await;
-        assert!(logged_in.contains("Max-Age=2592000"));
-        assert!(!set_cookie(Some(user), None).await.contains("Max-Age"));
-        assert!(!set_cookie(None, max_age).await.contains("Max-Age"));
-    }
-
     #[test]
-    fn cookie_max_age_rejects_values_that_are_not_positive_seconds() {
-        for invalid in ["", "0", "-1", "30d"] {
-            assert_eq!(parse_cookie_max_age(invalid), None);
-        }
+    fn login_redirect_sets_session_cookie() {
+        let request = Request::builder()
+            .header("accept", "text/html")
+            .header("x-forwarded-proto", "https")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = handle_unauthorized_request(
+            test_app_state(),
+            request,
+            PrivateCookieJar::new(Key::generate()),
+            "public.example".parse().unwrap(),
+        )
+        .into_response();
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        assert!(!cookie.contains("Max-Age"));
     }
 
     #[tokio::test]
@@ -961,7 +931,7 @@ mod tests {
             PrivateCookieJar::new(Key::generate()),
             &UserState::LoggedOut(oidc_state),
             true,
-            None,
+            Duration::ZERO,
         );
 
         let (_, redirect) = oauth(
